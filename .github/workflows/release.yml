@@ -1,0 +1,203 @@
+name: Build Multi-Platform
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    permissions:
+      contents: write
+      
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows
+            arch: x64
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+            platform: windows
+            arch: x86
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            platform: windows
+            arch: arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos
+            arch: x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos
+            arch: arm64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux
+            arch: x64
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            platform: linux
+            arch: arm64
+          - os: ubuntu-22.04
+            target: i686-unknown-linux-gnu
+            platform: linux
+            arch: x86
+
+    runs-on: ${{ matrix.os }}
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+
+      - name: Cleanup Linux Package Sources
+        if: matrix.platform == 'linux'
+        run: sudo rm -f /etc/apt/sources.list.d/*.list
+
+      - name: Install Linux dependencies (x64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install Linux ARM64 Cross-Dependencies
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo tee /etc/apt/sources.list <<EOF
+          deb [arch=amd64] http://azure.archive.ubuntu.com/ubuntu/ jammy main restricted universe multiverse
+          deb [arch=amd64] http://azure.archive.ubuntu.com/ubuntu/ jammy-updates main restricted universe multiverse
+          deb [arch=amd64] http://azure.archive.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe multiverse
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            libwebkit2gtk-4.1-dev:arm64 libssl-dev:arm64 libayatana-appindicator3-dev:arm64 \
+            librsvg2-dev:arm64 libxdo-dev:arm64
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig" >> $GITHUB_ENV
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> $GITHUB_ENV
+      - name: Install Linux x86 Cross-Dependencies
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo tee /etc/apt/sources.list <<EOF
+          deb [arch=amd64,i386] http://azure.archive.ubuntu.com/ubuntu/ jammy main restricted universe multiverse
+          deb [arch=amd64,i386] http://azure.archive.ubuntu.com/ubuntu/ jammy-updates main restricted universe multiverse
+          deb [arch=amd64,i386] http://azure.archive.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib g++-multilib \
+            libwebkit2gtk-4.1-dev:i386 libgtk-3-dev:i386 libssl-dev:i386 librsvg2-dev:i386
+          sudo apt-get install -y libxdo-dev:i386 || true
+          sudo apt-get install -y libayatana-appindicator3-dev:i386 || true
+          echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig" >> $GITHUB_ENV
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> $GITHUB_ENV
+          echo "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=gcc" >> $GITHUB_ENV
+      # --------------------------------
+
+      - name: Build Tauri app
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" == "windows" ]; then
+            BUNDLES=""
+            npm run tauri build -- --target ${{ matrix.target }} --bundles $BUNDLES
+          elif [ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]; then
+            npm run tauri build -- --target ${{ matrix.target }} --bundles deb,rpm
+          else
+            npm run tauri build -- --target ${{ matrix.target }}
+          fi
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+
+      - name: Zip macOS app (if macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
+            ARCH="aarch64"
+          else
+            ARCH="x64"
+          fi
+          zip -r src-tauri/target/${{ matrix.target }}/release/bundle/macos/kuwo-downloader-macos-$ARCH.zip src-tauri/target/${{ matrix.target }}/release/bundle/macos/kuwo-downloader.app/
+          echo "Created kuwo-downloader-macos-$ARCH.zip"
+
+
+      - name: Rename Windows Binary
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          cd src-tauri/target/${{ matrix.target }}/release
+
+          if [ -f "kuwo-downloader.exe" ]; then
+            mv "kuwo-downloader.exe" "kuwo-downloader-${{ matrix.platform }}-${{ matrix.arch }}.exe"
+            echo "Renamed exe to kuwo-downloader-${{ matrix.platform }}-${{ matrix.arch }}.exe"
+          else
+            echo "Error: kuwo-downloader.exe not found!"
+            exit 1
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kuwo-downloader-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/
+            src-tauri/target/${{ matrix.target }}/release/kuwo-downloader-*.exe
+            !src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dSYM/
+          retention-days: 30
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            src-tauri/target/${{ matrix.target }}/release/kuwo-downloader-${{ matrix.platform }}-${{ matrix.arch }}.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.zip
+            src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+      
+      - name: Create checksums
+        run: |
+          find . -type f \( -name "*.zip" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.dmg" -o -name "*.rpm" \) -exec sha256sum {} + > checksums.txt
+          cat checksums.txt
+      - name: Upload checksums
+        uses: softprops/action-gh-release@v1
+        with:
+          files: checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
